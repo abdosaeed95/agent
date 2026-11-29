@@ -34,7 +34,7 @@ def setup():
 @click.option("--restart-web-workers", default=True)
 @click.option("--restart-rq-workers", default=True)
 @click.option("--restart-redis", default=True)
-@click.option("--skip-repo-setup", default=False)
+@click.option("--skip-repo-setup", default=True)
 @click.option("--skip-patches", default=False)
 def update(restart_web_workers, restart_rq_workers, restart_redis, skip_repo_setup, skip_patches):
     Server().update_agent_cli(

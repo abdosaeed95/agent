@@ -643,15 +643,14 @@ class Server(Base):
         restart_redis=True,
         restart_rq_workers=True,
         restart_web_workers=True,
-        skip_repo_setup=False,
+        skip_repo_setup=True,
         skip_patches=False,
     ):
         directory = os.path.join(self.directory, "repo")
-        if skip_repo_setup:
-            self.execute("git reset --hard", directory=directory)
-            self.execute("git clean -fd", directory=directory)
-            self.execute("git fetch upstream", directory=directory)
-            self.execute("git merge --ff-only upstream/master", directory=directory)
+        if not skip_repo_setup:
+            branch = self.execute("git symbolic-ref --short HEAD", directory=directory)["output"].strip()
+            self.execute(f"git fetch upstream {quote(f'refs/heads/{branch}')}", directory=directory)
+            self.execute("git merge --ff-only FETCH_HEAD", directory=directory)
             self.execute("./env/bin/pip install -e repo", directory=self.directory)
 
         supervisor_status = get_supervisor_processes_status()
