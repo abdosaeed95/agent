@@ -13,6 +13,7 @@ from functools import partial
 from glob import glob
 from pathlib import Path, PurePath
 from random import choices
+from shlex import quote
 from textwrap import indent
 from typing import TYPE_CHECKING, TypedDict
 
@@ -20,6 +21,7 @@ import requests
 
 from agent.app import App
 from agent.base import AgentException, Base
+from agent.cli_sandbox import POLICY_LABEL, POLICY_VERSION, PROFILE_NAME, SECCOMP_PROFILE
 from agent.exceptions import InvalidSiteConfigException, SiteNotExistsException
 from agent.job import job, step
 from agent.site import Site
@@ -720,11 +722,9 @@ class Bench(Base):
 
     def start(self):
         if self.bench_config.get("single_container"):
-            try:
-                self.execute(f"docker stop {self.name}")
-                self.execute(f"docker rm {self.name}")
-            except Exception:
-                pass
+            sandbox_options = ""
+            if self.bench_config.get("cli_sandbox") is True:
+                sandbox_options = self.verify_cli_sandbox()
 
             ssh_port = self.bench_config.get("ssh_port", self.bench_config["web_port"] + 4000)
             ssh_ip = self.bench_config.get("private_ip", "127.0.0.1")
@@ -737,6 +737,7 @@ class Bench(Base):
 
             command = (
                 "docker run -d --init -u frappe "
+                f"{sandbox_options}"
                 f"--restart always --hostname {self.name} "
                 f"-p 127.0.0.1:{self.bench_config['web_port']}:8000 "
                 f"-p 127.0.0.1:{self.bench_config['socketio_port']}:9000 "
@@ -747,8 +748,13 @@ class Bench(Base):
                 f"-v {self.logs_directory}:{bench_directory}/logs "
                 f"-v {self.config_directory}:{bench_directory}/config "
                 f"{mounts} "
-                f"--name {self.name} {self.bench_config['docker_image']}"
+                f"--name {self.name} {quote(self.bench_config['docker_image'])}"
             )
+            try:
+                self.execute(f"docker stop {self.name}")
+                self.execute(f"docker rm {self.name}")
+            except Exception:
+                pass
         else:
             command = (
                 "docker stack deploy "
@@ -756,6 +762,23 @@ class Bench(Base):
                 f"--compose-file docker-compose.yml {self.name} "
             )
         return self.execute(command)
+
+    def verify_cli_sandbox(self):
+        options = (
+            f"--security-opt seccomp={quote(str(SECCOMP_PROFILE))} "
+            f"--security-opt apparmor={PROFILE_NAME} "
+            # The AppArmor policy retains protected paths without locking the proc mount.
+            "--security-opt systempaths=unconfined "
+            f"--security-opt no-new-privileges --label {POLICY_LABEL}={POLICY_VERSION} "
+        )
+        image = quote(self.bench_config["docker_image"])
+        self.execute(
+            "docker run --rm --pull never --network none -u frappe "
+            f"{options} --entrypoint /usr/bin/bwrap {image} "
+            "--unshare-all --die-with-parent --new-session --ro-bind / / "
+            "--proc /proc --dev /dev -- /usr/bin/true"
+        )
+        return options
 
     def stop(self):
         if self.bench_config.get("single_container"):
