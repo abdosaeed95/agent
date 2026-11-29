@@ -1,13 +1,66 @@
 from __future__ import annotations
 
 import unittest
+from importlib import import_module
 from unittest.mock import MagicMock, call, patch
 
+from click.testing import CliRunner
 from rq.timeouts import JobTimeoutException
 
 from agent import web
+from agent.cli import cli
 from agent.exceptions import AgentException
 from agent.server import Server
+
+
+class TestAgentUpdate(unittest.TestCase):
+    def test_cli_skips_repository_setup_by_default(self):
+        with patch.object(import_module("agent.cli"), "Server") as server:
+            result = CliRunner().invoke(cli, ["update"])
+
+        self.assertEqual(result.exit_code, 0)
+        self.assertTrue(server.return_value.update_agent_cli.call_args.kwargs["skip_repo_setup"])
+
+    def test_managed_update_preserves_the_provisioned_revision(self):
+        server = MagicMock(spec=Server)
+        server.directory = "/agent"
+        server._is_proxy_server.return_value = False
+        with patch("agent.server.get_supervisor_processes_status", return_value={"redis": "RUNNING"}):
+            Server.update_agent_cli(
+                server,
+                restart_redis=False,
+                restart_rq_workers=False,
+                restart_web_workers=False,
+                skip_repo_setup=True,
+                skip_patches=True,
+            )
+
+        server.execute.assert_not_called()
+
+    def test_explicit_repository_setup_uses_the_checked_out_branch(self):
+        server = MagicMock(spec=Server)
+        server.directory = "/agent"
+        server._is_proxy_server.return_value = False
+        server.execute.return_value = {"output": "fodista\n"}
+        with patch("agent.server.get_supervisor_processes_status", return_value={"redis": "RUNNING"}):
+            Server.update_agent_cli(
+                server,
+                restart_redis=False,
+                restart_rq_workers=False,
+                restart_web_workers=False,
+                skip_repo_setup=False,
+                skip_patches=True,
+            )
+
+        self.assertEqual(
+            server.execute.call_args_list,
+            [
+                call("git symbolic-ref --short HEAD", directory="/agent/repo"),
+                call("git fetch upstream refs/heads/fodista", directory="/agent/repo"),
+                call("git merge --ff-only FETCH_HEAD", directory="/agent/repo"),
+                call("./env/bin/pip install -e repo", directory="/agent"),
+            ],
+        )
 
 
 class TestServerCleanup(unittest.TestCase):
@@ -88,7 +141,7 @@ class TestServerProxyDetection(unittest.TestCase):
                 restart_redis=False,
                 restart_rq_workers=False,
                 restart_web_workers=False,
-                skip_repo_setup=False,
+                skip_repo_setup=True,
                 skip_patches=True,
             )
 
