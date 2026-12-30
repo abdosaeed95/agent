@@ -596,8 +596,10 @@ class Bench(Base):
         if self.bench_config.get("single_container"):
             self.update_supervisor()
             self.update_runtime_limits()
-            if (old_config["web_port"] != bench_config["web_port"]) or (
-                old_config["socketio_port"] != bench_config["socketio_port"]
+            if (
+                old_config["web_port"] != bench_config["web_port"]
+                or old_config["socketio_port"] != bench_config["socketio_port"]
+                or (old_config.get("shared_shell") is True) != (self.bench_config.get("shared_shell") is True)
             ):
                 self.deploy()
         else:
@@ -725,6 +727,10 @@ class Bench(Base):
             sandbox_options = ""
             if self.bench_config.get("cli_sandbox") is True:
                 sandbox_options = self.verify_cli_sandbox()
+
+            # Mount the directory so a restarted VM can replace its socket without replacing the bench.
+            if self.bench_config.get("shared_shell") is True:
+                sandbox_options += "-v /var/lib/press-shell/root/bridge:/run/press-shell:ro "
 
             ssh_port = self.bench_config.get("ssh_port", self.bench_config["web_port"] + 4000)
             ssh_ip = self.bench_config.get("private_ip", "127.0.0.1")

@@ -7,6 +7,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import MagicMock, PropertyMock, patch
 
+from jinja2 import Environment, PackageLoader
+
 from agent.bench import Bench
 from agent.cli_sandbox import POLICY_LABEL, PROFILE_NAME, SECCOMP_PROFILE, setup_cli_sandbox
 
@@ -50,6 +52,39 @@ class TestBenchCLISandbox(unittest.TestCase):
             self.assertIn(f"{POLICY_LABEL}=1", args)
             self.assertNotIn("--privileged", args)
             self.assertNotIn("--cap-add", args)
+
+    def test_vm_bridge_mount_is_read_only_and_requires_an_explicit_boolean(self):
+        template = Environment(loader=PackageLoader("agent", "templates")).get_template(
+            "bench/docker-compose.yml.jinja2"
+        )
+        mount = "/var/lib/press-shell/root/bridge:/run/press-shell:ro"
+        for value in (True, False, "true", None, 1):
+            with self.subTest(value=value):
+                self.config["shared_shell"] = value
+                self.bench.start()
+                args = shlex.split(self.bench.execute.call_args.args[0])
+                self.assertEqual(mount in args, value is True)
+                self.assertNotIn("/dev/kvm", args)
+                self.assertNotIn("shell.sock", self.bench.execute.call_args.args[0])
+                compose = template.render(**self.config)
+                self.assertEqual(compose.count(mount), 5 if value is True else 0)
+
+    def test_running_bench_refreshes_the_mount_on_opt_in_and_revocation(self):
+        self.config["socketio_port"] = 9000
+        self.bench.update_config = MagicMock()
+        self.bench.setup_nginx = MagicMock()
+        self.bench.update_supervisor = MagicMock()
+        self.bench.update_runtime_limits = MagicMock()
+        self.bench.deploy = MagicMock()
+        for old, new, expected in [(None, False, 0), (False, True, 1), (True, True, 0), (True, False, 1)]:
+            with self.subTest(old=old, new=new):
+                self.bench.deploy.reset_mock()
+                self.config["shared_shell"] = new
+                before = dict(self.config, shared_shell=old)
+                with patch.object(Bench, "bench_config", new_callable=PropertyMock) as config:
+                    config.side_effect = [before, self.config, self.config]
+                    Bench.update_config_job.__wrapped__(self.bench, {}, self.config)
+                self.assertEqual(self.bench.deploy.call_count, expected)
 
     def test_failed_sandbox_check_preserves_the_running_container(self):
         self.bench.execute.side_effect = RuntimeError("sandbox failed")
