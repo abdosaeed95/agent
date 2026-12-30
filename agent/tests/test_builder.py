@@ -1,8 +1,11 @@
 # Copyright (c) 2026, Fodista and contributors
 # See license.txt
 
+import json
 import unittest
+from pathlib import Path
 from subprocess import CalledProcessError, CompletedProcess
+from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
 
 from agent.builder import ImageBuilder
@@ -14,6 +17,7 @@ class TestImageBuilder(unittest.TestCase):
         no_push=False,
         maximum_compression=True,
         apply_new_build=True,
+        build_slave_image=False,
     ):
         compression = {
             "image_compression": "zstd",
@@ -35,6 +39,7 @@ class TestImageBuilder(unittest.TestCase):
                 },
                 platform="linux/amd64",
                 apply_new_build=apply_new_build,
+                build_slave_image=build_slave_image,
                 **(compression if maximum_compression else {}),
             )
 
@@ -92,6 +97,51 @@ class TestImageBuilder(unittest.TestCase):
         self.assertIn("--load", command)
         self.assertNotIn("--output", command)
         self.assertNotIn("push=true", command)
+
+    @patch("agent.builder.is_registry_healthy", return_value=True)
+    @patch("agent.builder.subprocess.run")
+    def test_slave_build_reuses_context_and_preserves_primary_digest(self, run, _registry):
+        builder = self.get_builder(build_slave_image=True)
+        builder.data = {}
+        builder.job = Mock()
+        builder.step = Mock()
+        builder.publish_data = Mock()
+        builder._ensure_buildx_builder = Mock()
+        builder._get_build_environment = Mock(return_value={})
+
+        def build(command, environment, input_filepath):
+            self.assertEqual(input_filepath, builder.filepath)
+            tag = "candidate-slave" if "-f Dockerfile.slave" in command else "candidate"
+            self.assertIn(f"-t {builder.image_repository}:{tag} ", command)
+            self.assertIn(f"name={builder.image_repository}:{tag},push=true,compression=zstd", command)
+            Path(builder.metadata_file).write_text(json.dumps({"containerimage.digest": f"sha256:{tag}"}))
+            yield "#1 DONE 1.0s\n"
+
+        with TemporaryDirectory() as directory, patch("agent.builder.Step"):
+            builder.metadata_file = f"{directory}/metadata.json"
+            builder._run = build
+            result = builder._build_and_push()
+
+        self.assertEqual(result["image_digest"], "sha256:candidate")
+        self.assertEqual(result["slave_image_digest"], "sha256:candidate-slave")
+        self.assertEqual(
+            [call.args[0][-1] for call in run.call_args_list],
+            [f"{builder.image_repository}:{tag}@sha256:{tag}" for tag in ("candidate", "candidate-slave")],
+        )
+        self.assertEqual(len(builder.output["push"]), 2)
+        self.assertEqual(builder.output["build"].count("#1 DONE 1.0s\n"), 1)
+
+    def test_slave_cannot_reuse_primary_build_metadata(self):
+        builder = self.get_builder(build_slave_image=True)
+        builder.data = {}
+        builder.publish_data = Mock()
+        builder._run = Mock(return_value=[])
+        with TemporaryDirectory() as directory:
+            builder.metadata_file = f"{directory}/metadata.json"
+            Path(builder.metadata_file).write_text('{"containerimage.digest":"sha256:primary"}')
+            builder._build_variant({}, slave=True)
+        with self.assertRaisesRegex(RuntimeError, "digest"):
+            builder._verify_pushed_image(slave=True)
 
     @patch.object(ImageBuilder, "_push_docker_image")
     @patch.object(ImageBuilder, "_build_image")

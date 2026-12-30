@@ -58,6 +58,7 @@ class ImageBuilder(Base):
         force_compression: bool = False,
         oci_mediatypes: bool = False,
         apply_new_build: bool = False,
+        build_slave_image: bool = False,
     ) -> None:
         super().__init__()
 
@@ -80,6 +81,7 @@ class ImageBuilder(Base):
         self.force_compression = force_compression
         self.oci_mediatypes = oci_mediatypes
         self.apply_new_build = apply_new_build
+        self.build_slave_image = build_slave_image
         self.image_digest = ""
         self.docker_config_directory = ""
         self.metadata_file = f"{self.filepath}.metadata.json"
@@ -137,31 +139,33 @@ class ImageBuilder(Base):
         # Note: build command and environment are different from when
         # build runs on the press server.
         environment = self._get_build_environment()
-        command = self._get_build_command()
+        if self.apply_new_build:
+            self._ensure_buildx_builder(environment)
 
-        if not self.apply_new_build:
-            result = self._run(
-                command=command,
-                environment=environment,
-                input_filepath=self.filepath,
-            )
-            self.output["build"] = []
-            self._publish_docker_build_output(result)
-            return {"output": self.output["build"]}
+        self._build_variant(environment)
+        if self.build_slave_image and not self.build_failed:
+            self._build_variant(environment, slave=True)
+        return {"output": self.output["build"]}
 
-        self._ensure_buildx_builder(environment)
+    def _build_variant(self, environment: dict, *, slave=False):
+        command = self._get_build_command(slave=slave)
         output_start = len(self.output["build"])
 
         for attempt in range(self.MAX_BUILD_ATTEMPTS):
+            if self.apply_new_build and os.path.exists(self.metadata_file):
+                os.remove(self.metadata_file)
             result = self._run(
                 command=command,
                 environment=environment,
                 input_filepath=self.filepath,
             )
             del self.output["build"][output_start:]
-            self._publish_docker_build_output(result)
+            # Press tracks step numbers and the primary digest from unprefixed lines.
+            self._publish_docker_build_output((f"[slave] {line}" for line in result) if slave else result)
+            if not self.apply_new_build:
+                return
             if not self.build_failed:
-                self._load_image_digest()
+                self._load_image_digest(slave=slave)
                 break
 
             if (
@@ -173,24 +177,23 @@ class ImageBuilder(Base):
 
             time.sleep(self.REGISTRY_RETRY_DELAY)
 
-        return {"output": self.output["build"]}
-
     def _is_retryable_registry_failure(self, output_start: int = 0):
         output = "".join(self.output["build"][output_start:]).lower()
         return any(marker in output for marker in self.REGISTRY_ERROR_MARKERS)
 
-    def _get_build_command(self) -> str:
+    def _get_build_command(self, *, slave=False) -> str:
+        image_name = self._get_image_name(slave=slave)
+        dockerfile = " -f Dockerfile.slave" if slave else ""
         if not self.apply_new_build:
             command = f"docker buildx build --platform {self.platform}"
-            command = f"{command} -t {self._get_image_name()}"
+            command = f"{command} -t {image_name}{dockerfile}"
             if self.no_cache:
                 command = f"{command} --no-cache"
             return f"{command} - "
 
         command = f"docker buildx build --builder {self.BUILDER_NAME} --platform {self.platform}"
-        image_name = self._get_image_name()
         metadata_file = self.metadata_file
-        command = f"{command} -t {image_name}"
+        command = f"{command} -t {image_name}{dockerfile}"
         command = f"{command} --metadata-file {metadata_file}"
 
         if self.no_cache:
@@ -324,7 +327,7 @@ class ImageBuilder(Base):
                     raise
                 time.sleep(self.REGISTRY_RETRY_DELAY)
 
-    def _load_image_digest(self):
+    def _load_image_digest(self, *, slave=False):
         metadata_file = self.metadata_file
         if self.build_failed or not os.path.exists(metadata_file):
             return
@@ -334,6 +337,10 @@ class ImageBuilder(Base):
 
         image_digest = metadata.get("containerimage.digest", "")
         if not image_digest:
+            return
+
+        if slave:
+            self.data["slave_image_digest"] = image_digest
             return
 
         self.image_digest = image_digest
@@ -353,6 +360,8 @@ class ImageBuilder(Base):
             return self._push_legacy_docker_image()
 
         self._verify_pushed_image()
+        if self.build_slave_image:
+            self._verify_pushed_image(slave=True)
         if not is_registry_healthy(
             self.registry["url"], self.registry["username"], self.registry["password"]
         ):
@@ -365,6 +374,14 @@ class ImageBuilder(Base):
                 "progress": self.image_digest,
             }
         )
+        if self.build_slave_image:
+            self.output["push"].append(
+                {
+                    "id": self._get_image_name(slave=True),
+                    "status": "Pushed",
+                    "progress": self.data["slave_image_digest"],
+                }
+            )
         self._publish_throttled_output(True)
         return self.output["push"]
 
@@ -380,6 +397,8 @@ class ImageBuilder(Base):
                     raise RegistryDownException("Registry is currently down")
 
                 self._push_legacy_image(client)
+                if self.build_slave_image:
+                    self._push_legacy_image(client, slave=True)
 
                 if not is_registry_healthy(
                     self.registry["url"], self.registry["username"], self.registry["password"]
@@ -398,7 +417,7 @@ class ImageBuilder(Base):
 
         return self.output["push"]
 
-    def _push_legacy_image(self, client):
+    def _push_legacy_image(self, client, *, slave=False):
         auth_config = {
             "username": self.registry["username"],
             "password": self.registry["password"],
@@ -406,7 +425,7 @@ class ImageBuilder(Base):
         }
         for line in client.images.push(
             self.image_repository,
-            self.image_tag,
+            self.image_tag + ("-slave" if slave else ""),
             stream=True,
             decode=True,
             auth_config=auth_config,
@@ -414,8 +433,8 @@ class ImageBuilder(Base):
             self.output["push"].append(line)
             self._publish_throttled_output(False)
 
-    def _verify_pushed_image(self):
-        image_digest = self.image_digest
+    def _verify_pushed_image(self, *, slave=False):
+        image_digest = self.data.get("slave_image_digest") if slave else self.image_digest
         if not image_digest:
             raise RuntimeError("BuildKit did not return an image digest")
 
@@ -427,7 +446,7 @@ class ImageBuilder(Base):
                 "buildx",
                 "imagetools",
                 "inspect",
-                f"{self._get_image_name()}@{image_digest}",
+                f"{self._get_image_name(slave=slave)}@{image_digest}",
             ],
             check=True,
             capture_output=True,
@@ -448,8 +467,8 @@ class ImageBuilder(Base):
         self.last_published = now
         self.publish_data(self.output)
 
-    def _get_image_name(self):
-        return f"{self.image_repository}:{self.image_tag}"
+    def _get_image_name(self, *, slave=False):
+        return f"{self.image_repository}:{self.image_tag}" + ("-slave" if slave else "")
 
     def _run(
         self,
