@@ -22,6 +22,9 @@ services:
     volumes:
       - logs:/home/frappe/frappe-bench/logs:rw
       - sites:/home/frappe/frappe-bench/sites:rw
+{% if shared_shell is sameas true %}
+      - /var/lib/press-shell/root/bridge:/run/press-shell:ro
+{% endif %}
     depends_on:
       - redis-cache
       - redis-queue
@@ -44,6 +47,9 @@ services:
     working_dir: /home/frappe/frappe-bench
     volumes:
       - sites:/home/frappe/frappe-bench/sites:rw
+{% if shared_shell is sameas true %}
+      - /var/lib/press-shell/root/bridge:/run/press-shell:ro
+{% endif %}
       - logs:/home/frappe/frappe-bench/logs:rw
     depends_on:
       - redis-cache
@@ -55,6 +61,9 @@ services:
     working_dir: /home/frappe/frappe-bench
     volumes:
       - sites:/home/frappe/frappe-bench/sites:rw
+{% if shared_shell is sameas true %}
+      - /var/lib/press-shell/root/bridge:/run/press-shell:ro
+{% endif %}
       - logs:/home/frappe/frappe-bench/logs:rw
     depends_on:
       - redis-cache
@@ -68,6 +77,9 @@ services:
     working_dir: /home/frappe/frappe-bench
     volumes:
       - sites:/home/frappe/frappe-bench/sites:rw
+{% if shared_shell is sameas true %}
+      - /var/lib/press-shell/root/bridge:/run/press-shell:ro
+{% endif %}
       - logs:/home/frappe/frappe-bench/logs:rw
     depends_on:
       - redis-cache
@@ -81,6 +93,9 @@ services:
     working_dir: /home/frappe/frappe-bench
     volumes:
       - sites:/home/frappe/frappe-bench/sites:rw
+{% if shared_shell is sameas true %}
+      - /var/lib/press-shell/root/bridge:/run/press-shell:ro
+{% endif %}
       - logs:/home/frappe/frappe-bench/logs:rw
     depends_on:
       - redis-cache
